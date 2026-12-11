@@ -89,6 +89,22 @@ class RelevanceTests(unittest.TestCase):
         self.assertEqual(calls[0]['search_term'], '(cybersecurity) AND (stage OR internship OR stagiaire OR PFE)')
         self.assertEqual(len(next(e[1] for e in events if e[0] == 'batch')), 2)
 
+    def test_internship_board_filter_skips_bayt(self):
+        # Bayt's employment-type filter drops nearly all Moroccan postings (verified live:
+        # 0 results with job_type=internship vs 7 without), so rely on local internship checks.
+        import pandas as pd
+        calls = []
+        def scrape(**params):
+            calls.append(params)
+            return pd.DataFrame([{'title': 'SOC Internship'}])
+        settings = dict(query='cybersecurity', expand=False, cities=['Rabat'], sites=['indeed', 'bayt'],
+                        limit=10, internships=True)
+        SearchRunner(scrape=scrape, pacing=0).run(settings, [].append, threading.Event())
+        by_site = {c['site_name'][0]: c for c in calls}
+        self.assertEqual(by_site['indeed']['job_type'], 'internship')
+        self.assertNotIn('job_type', by_site['bayt'])
+        self.assertEqual(by_site['bayt']['search_term'], 'cybersecurity')
+
     def test_background_alert_counts_relevant_jobs_while_preserving_library(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / 'workspace.sqlite3')

@@ -581,7 +581,7 @@ class SearchRunner:
             if settings.get('internships'):
                 if site == 'linkedin':
                     params['search_term'] = f'({term}) AND (stage OR internship OR stagiaire OR PFE)'
-                else:
+                elif site != 'bayt':  # Bayt rarely tags internships; local relevance checks filter instead.
                     params['job_type'] = 'internship'
             if settings.get('days'):
                 params['hours_old'] = settings['days'] * 24
