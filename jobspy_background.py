@@ -16,9 +16,9 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from jobspy_features import WorkspaceLock, inspect_listing, matches_filters, native_notify
-from jobspy_services import Store, SearchRunner, configure_logging, internship_evidence
+from jobspy_services import Store, SearchRunner, configure_logging, internship_evidence, matches_query
 
-BASE = Path(__file__).resolve().parent
+from jobspy_paths import BASE
 
 
 def task_name(database):
@@ -64,7 +64,8 @@ def task_xml(database, user_sid, executable=None):
     if python.name.casefold() == 'python.exe' and python.with_name('pythonw.exe').exists():
         python = python.with_name('pythonw.exe')
     add(action, 'Command', str(python))
-    add(action, 'Arguments', subprocess.list2cmdline([str(BASE / 'jobspy_background.py'), '--once', '--database', str(Path(database).resolve())]))
+    arguments = (['--background'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())])
+    add(action, 'Arguments', subprocess.list2cmdline(arguments + ['--once', '--database', str(Path(database).resolve())]))
     add(action, 'WorkingDirectory', str(BASE))
     return ET.tostring(root, encoding='unicode')
 
@@ -136,22 +137,29 @@ def run_cycle(store, runner=None, notify=native_notify, checker=inspect_listing,
                 from jobspy_services import build_tasks
                 result.update(failed=build_tasks(settings), fatal=str(exc))
             failed = result.get('failed', [])
-            summary = f"Background: {len(new_ids)} new jobs; {result.get('answered', 0)} requests completed; {len(failed)} failed."
+            from jobspy_productivity import feedback_allows
+            feedback_rules = store.feedback(settings.get('query', ''), preset['name'])
+            matches = [j for j in store.jobs() if j['_key'] in new_ids and feedback_allows(j, feedback_rules)
+                       and matches_query(j, settings.get('query', ''))
+                       and (not settings.get('internships') or internship_evidence(j))
+                       and matches_filters(j, settings.get('filters', {}))]
+            summary = f"Background: {len(matches)} matching / {len(new_ids)} new jobs saved; {result.get('answered', 0)} requests completed; {len(failed)} failed."
             if result.get('fatal'):
                 summary += ' Search failed: ' + result['fatal']
             store.finish_search(search_id, summary, failed)
             store.set('failed_tasks', failed)
             store.set('last_search_settings', settings)
-            if new_ids and store.get('notifications', True):
-                matches = [j for j in store.jobs() if j['_key'] in new_ids
-                           and (not settings.get('internships') or internship_evidence(j))
-                           and matches_filters(j, settings.get('filters', {}))]
-                if matches:
-                    notify('New opportunities', f'{len(matches)} new matching jobs saved for {preset["name"]}.')
+            if matches and store.get('notifications', True):
+                notify('New opportunities', f'{len(matches)} new matching jobs saved for {preset["name"]}.')
         if store.get('notifications', True):
+            from jobspy_i18n import Localizer
+            tr = Localizer(store.get('language', 'en')).tr
             for kind, job, field in store.due_reminders():
-                if notify(kind, f'{job["title"]} — {job.get("company", "")}'):
+                if notify(tr(kind), f'{job["title"]} — {job.get("company", "")}'):
                     store.annotate(job['_key'], **{field: date.today().isoformat()})
+            for kind, job, record_kind, record in store.due_planning_reminders():
+                if notify(tr(kind), record['title'] + ' — ' + job['title']):
+                    store.mark_planning_reminder(record_kind, record)
         if store.get('auto_check_listings', True):
             cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
             stale = [j for j in store.jobs() if j.get('job_url') and j['_checked_at'] < cutoff

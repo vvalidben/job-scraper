@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
 
-BASE = Path(__file__).resolve().parent
+from jobspy_paths import BASE
 BG, WHITE, INK, MUTED = '#f3f5f7', '#ffffff', '#162333', '#627387'
 NAVY, ACCENT, LINE = '#142638', '#12756e', '#dce3e9'
 
@@ -65,7 +65,7 @@ def search_jobs(settings, emit, stop, scrape=None):
                           description_format='plain', verbose=0)
             if settings['internships']:
                 if site == 'linkedin':
-                    params['search_term'] = f'{query} (stage OR internship OR stagiaire OR PFE)'
+                    params['search_term'] = f'({query}) AND (stage OR internship OR stagiaire OR PFE)'
                 else:
                     params['job_type'] = 'internship'
             if settings['days']:

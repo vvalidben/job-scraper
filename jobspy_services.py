@@ -19,6 +19,9 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
 from jobspy_features import iso_date
+from jobspy_career import CareerStore
+from jobspy_relevance import is_cyber_query, matches_query
+from jobspy_exports import export_destination
 
 STATUSES = ('Interested', 'Applied', 'Interview', 'Offer', 'Rejected', 'Archived')
 SKILLS = {
@@ -67,11 +70,13 @@ def canonical_url(value):
                 if not k.lower().startswith('utm_') and k.lower() not in
                 ('trk', 'trackingid', 'refid', 'ref', 'source', 'src', 'from')]
         host = p.hostname.lower().removeprefix('www.')
+        if ':' in host:
+            host = f'[{host}]'
         port = p.port
         if port and port not in (80, 443):
             host += f':{port}'
         path = p.path.rstrip('/') or '/'
-        if host.endswith('linkedin.com'):
+        if host == 'linkedin.com' or host.endswith('.linkedin.com'):
             match = re.search(r'/jobs/view/(?:.*-)?(\d+)$', path)
             if match:
                 return f'https://linkedin.com/jobs/view/{match[1]}'
@@ -105,8 +110,7 @@ def expand_queries(query, expand=True):
     if not terms:
         raise ValueError('Enter at least one search term.')
     if expand and len(terms) == 1:
-        n = normalize(terms[0])
-        if any(x in n for x in ('cyber', 'securite informatique', 'soc')):
+        if is_cyber_query(terms[0]):
             terms += ['cybersecurity', 'cybersécurité', 'sécurité informatique', 'SOC analyst']
     return list(dict.fromkeys(terms))[:8]
 
@@ -161,13 +165,16 @@ def configure_logging(base):
     return logger
 
 
-class Store:
+class Store(CareerStore):
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
-            if db.execute('PRAGMA user_version').fetchone()[0] > 2:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version > 5:
                 raise ValueError('This workspace needs a newer version of JobSpy Studio.')
+            if version in (1, 2, 3, 4):
+                self.backup(self.path.parent / 'backups' / f'pre-upgrade-v{version}-{datetime.now():%Y%m%d-%H%M%S-%f}.sqlite3')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS jobs (
                   key TEXT PRIMARY KEY, fingerprint TEXT, data TEXT NOT NULL,
@@ -190,7 +197,8 @@ class Store:
             for name, default in additions.items():
                 if name not in columns:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
-            db.execute('PRAGMA user_version = 2')
+            self.init_career(db)
+            db.execute('PRAGMA user_version = 5')
 
     @contextmanager
     def connect(self):
@@ -216,7 +224,7 @@ class Store:
         now = datetime.now(timezone.utc).isoformat(timespec='seconds')
         with self.connect() as db:
             for raw in rows:
-                job = {k: clean(v) for k, v in raw.items() if not k.startswith('_')}
+                job = {k: clean(v) for k, v in raw.items() if isinstance(k, str) and not k.startswith('_')}
                 if not job.get('title'):
                     continue
                 url = canonical_url(job.get('job_url'))
@@ -244,7 +252,8 @@ class Store:
                             if name not in ('job_url', 'site') or not old.get(name):
                                 old[name] = value
                     old['sources'] = ', '.join(sorted(s for s in sources if s))
-                    db.execute('UPDATE jobs SET data=?, last_seen=? WHERE key=?', (json.dumps(old, ensure_ascii=False), now, key))
+                    db.execute('UPDATE jobs SET data=?, fingerprint=?, last_seen=? WHERE key=?',
+                               (json.dumps(old, ensure_ascii=False), fingerprint(old), now, key))
                 else:
                     job['sources'] = job.get('site', '')
                     db.execute('INSERT INTO jobs(key,fingerprint,data,first_seen,last_seen) VALUES (?,?,?,?,?)',
@@ -254,7 +263,8 @@ class Store:
                     db.execute('INSERT OR IGNORE INTO aliases VALUES (?,?)', (url, key))
                 detected = iso_date(job.get('valid_through') or job.get('application_deadline'))
                 if detected and (not row or row['deadline_origin'] != 'manual' or not row['deadline']):
-                    db.execute("UPDATE jobs SET deadline=?, deadline_origin='source', reminder='' WHERE key=? AND deadline!=?",
+                    db.execute("""UPDATE jobs SET deadline=?, deadline_origin='source', reminder=''
+                               WHERE key=? AND deadline!=? AND (deadline='' OR deadline_origin!='manual')""",
                                (detected, key, detected))
         return new
 
@@ -281,23 +291,39 @@ class Store:
         if 'availability' in fields and fields['availability'] not in ('Open', 'Closed', 'Unknown'):
             raise ValueError('Invalid availability.')
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT * FROM jobs WHERE key=?', (key,)).fetchone()
+            for field, reminder in (('deadline', 'reminder'), ('follow_up', 'follow_reminder'),
+                                    ('interview_at', 'interview_reminder')):
+                if previous and field in fields and fields[field] != previous[field]:
+                    fields[reminder] = ''
+            if previous and 'status' in fields and fields['status'] != previous['status']:
+                db.execute('INSERT INTO status_events(job_key,old_status,new_status,changed_at) VALUES (?,?,?,?)',
+                           (key, previous['status'], fields['status'], datetime.now(timezone.utc).isoformat()))
             if fields.get('status') == 'Applied' and 'applied_on' not in fields:
                 db.execute("UPDATE jobs SET applied_on=? WHERE key=? AND applied_on=''", (date.today().isoformat(), key))
             db.execute('UPDATE jobs SET ' + ','.join(f'{k}=?' for k in fields) + ' WHERE key=?', (*fields.values(), key))
 
     def apply_check(self, key, result):
         fields = {k: result[k] for k in ('checked_at', 'availability', 'availability_note')}
-        with self.connect() as db:
-            row = db.execute('SELECT deadline,deadline_origin FROM jobs WHERE key=?', (key,)).fetchone()
         detected = result.get('detected_deadline')
-        if row and detected and (not row['deadline'] or row['deadline_origin'] != 'manual'):
-            fields.update(deadline=detected, deadline_origin='source', reminder='')
-        self.annotate(key, **fields)
+        if detected and iso_date(detected) != detected:
+            raise ValueError('Use YYYY-MM-DD for the detected deadline.')
+        if fields['availability'] not in ('Open', 'Closed', 'Unknown'):
+            raise ValueError('Invalid availability.')
+        with self.connect() as db:
+            # Keep the manual-override decision and update in one transaction.
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT deadline,deadline_origin FROM jobs WHERE key=?', (key,)).fetchone()
+            if row and detected and (not row['deadline'] or row['deadline_origin'] != 'manual'):
+                fields.update(deadline=detected, deadline_origin='source')
+                if row['deadline'] != detected:
+                    fields['reminder'] = ''
+            db.execute('UPDATE jobs SET ' + ','.join(f'{k}=?' for k in fields) + ' WHERE key=?',
+                       (*fields.values(), key))
 
     def backup(self, destination):
-        destination = Path(destination)
-        if destination.resolve() == self.path.resolve():
-            raise ValueError('Choose a different file for the backup.')
+        destination = export_destination(destination, self.path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         import os
         import tempfile
@@ -320,7 +346,8 @@ class Store:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
                 if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise ValueError('Backup failed its database integrity check.')
-                if db.execute('PRAGMA user_version').fetchone()[0] not in (1, 2):
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+                if version not in (1, 2, 3, 4, 5):
                     raise ValueError('Unsupported workspace backup version.')
                 expected = {
                     'jobs': {'key', 'fingerprint', 'data', 'first_seen', 'last_seen', 'seen', 'favorite', 'status', 'notes', 'deadline', 'reminder'},
@@ -328,20 +355,113 @@ class Store:
                     'searches': {'id', 'started', 'finished', 'settings', 'summary', 'failed'},
                     'presets': {'name', 'settings', 'interval_hours', 'next_run'},
                 }
+                if version >= 3:
+                    expected.update(documents={'id', 'job_key', 'kind', 'filename', 'added_at', 'sha256', 'content'},
+                                    status_events={'id', 'job_key', 'old_status', 'new_status', 'changed_at'})
+                if version >= 4:
+                    expected.update(application_tasks={'id', 'job_key', 'title', 'due_on', 'completed', 'reminder', 'created_at', 'updated_at'},
+                        interview_rounds={'id', 'job_key', 'title', 'scheduled_at', 'interviewer', 'contact', 'location', 'questions', 'notes', 'feedback', 'outcome', 'reminder', 'created_at', 'updated_at'})
+                if version >= 5:
+                    expected.update(search_feedback={'id', 'scope', 'job_key', 'reason', 'field', 'value', 'created_at'},
+                        watched_companies={'id', 'name', 'website', 'careers_url', 'contact', 'notes', 'stage', 'next_action', 'follow_up', 'created_at', 'updated_at'})
                 for table, columns in expected.items():
                     if not columns <= {r[1] for r in db.execute(f'PRAGMA table_info({table})')}:
                         raise ValueError('This is not a complete Studio workspace backup.')
                 for (payload,) in db.execute('SELECT data FROM jobs'):
                     if not isinstance(json.loads(payload), dict):
                         raise ValueError('Invalid job data in backup.')
-                for (payload,) in db.execute('SELECT value FROM meta'):
-                    json.loads(payload)
+                metadata_types = {'settings': dict, 'last_search_settings': (dict, type(None)),
+                                  'profile': str, 'skill_synonyms': dict, 'extra_skills': list,
+                                  'failed_tasks': list, 'notifications': bool,
+                                  'background_enabled': bool, 'auto_check_listings': bool,
+                                  'csv_migrated': bool, 'language': str, 'capture_enabled': bool,
+                                  'capture_port': int, 'capture_token': str}
+                for name, payload in db.execute('SELECT key,value FROM meta'):
+                    value = json.loads(payload)
+                    if name in metadata_types and not isinstance(value, metadata_types[name]):
+                        raise ValueError(f'Invalid {name.replace("_", " ")} in backup.')
+                    if name == 'language' and value not in ('en', 'fr'):
+                        raise ValueError('Invalid interface language in backup.')
+                    if name == 'capture_port' and (isinstance(value, bool) or not 1024 <= value <= 65535):
+                        raise ValueError('Invalid capture port in backup.')
+                    if name == 'capture_token' and value and not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', value):
+                        raise ValueError('Invalid capture connection key in backup.')
+                    if name == 'extra_skills' and any(not isinstance(skill, str) for skill in value):
+                        raise ValueError('Invalid added skills in backup.')
+                    if name == 'skill_synonyms':
+                        if any(not isinstance(skill, str) for skill in value):
+                            raise ValueError('Invalid skill synonyms in backup.')
+                        from jobspy_career import skill_catalog
+                        skill_catalog(value)
+                    if name in ('settings', 'last_search_settings') and value is not None:
+                        Store.validate_search_settings(value)
                 for (payload,) in db.execute('SELECT settings FROM presets'):
-                    if not isinstance(json.loads(payload), dict):
-                        raise ValueError('Invalid saved search in backup.')
+                    Store.validate_search_settings(json.loads(payload))
+                if version >= 3:
+                    for content, digest in db.execute('SELECT content,sha256 FROM documents'):
+                        if not isinstance(content, bytes) or hashlib.sha256(content).hexdigest() != digest:
+                            raise ValueError('Damaged application document in backup.')
+                if version >= 4:
+                    from jobspy_planning import checked_date, checked_text, INTERVIEW_OUTCOMES
+                    for row in db.execute('SELECT job_key,title,due_on,completed FROM application_tasks'):
+                        key, title, due, complete = row
+                        checked_text(title, 'Task title', 240, True)
+                        checked_date(due)
+                        if complete not in (0, 1) or not db.execute('SELECT 1 FROM jobs WHERE key=?', (key,)).fetchone():
+                            raise ValueError('Invalid application task in backup.')
+                    for row in db.execute('SELECT job_key,title,scheduled_at,outcome,interviewer,contact,location,questions,notes,feedback FROM interview_rounds'):
+                        key, title, when, outcome, *texts = row
+                        checked_text(title, 'Round title', 240, True)
+                        checked_date(when, True)
+                        for value, limit in zip(texts, (500, 1000, 2000, 30000, 30000, 30000)):
+                            checked_text(value, 'Interview field', limit)
+                        if outcome not in INTERVIEW_OUTCOMES or not db.execute('SELECT 1 FROM jobs WHERE key=?', (key,)).fetchone():
+                            raise ValueError('Invalid interview round in backup.')
+                if version >= 5:
+                    from jobspy_productivity import FEEDBACK_REASONS, REASON_FIELDS, COMPANY_STAGES
+                    feedback_ids, feedback_pairs = set(), set()
+                    for identifier, scope, key, reason, field, value in db.execute('SELECT id,scope,job_key,reason,field,value FROM search_feedback'):
+                        if (not isinstance(identifier, str) or not identifier or not isinstance(scope, str) or not re.fullmatch(r'[0-9a-f]{64}', scope)
+                                or reason not in FEEDBACK_REASONS or field not in ('job', REASON_FIELDS.get(reason))):
+                            raise ValueError('Invalid relevance preference in backup.')
+                        if identifier in feedback_ids or (scope, key) in feedback_pairs:
+                            raise ValueError('Duplicate relevance preference in backup.')
+                        feedback_ids.add(identifier)
+                        feedback_pairs.add((scope, key))
+                        checked_text(value, 'Excluded value', 300, field != 'job')
+                        if (field == 'job' and value) or (field != 'job' and not value) or not db.execute('SELECT 1 FROM jobs WHERE key=?', (key,)).fetchone():
+                            raise ValueError('Invalid relevance preference in backup.')
+                    company_names = set()
+                    for row in db.execute('SELECT id,name,website,careers_url,contact,notes,stage,next_action,follow_up FROM watched_companies'):
+                        identifier, name, website, careers, contact, notes, stage, action, follow_up = row
+                        checked_text(identifier, 'Company ID', 100, True)
+                        for value, limit in ((name,300),(website,4000),(careers,4000),(contact,2000),(notes,30000),(action,500)):
+                            checked_text(value, 'Company field', limit)
+                        checked_text(name, 'Company name', 300, True)
+                        checked_date(follow_up)
+                        if stage not in COMPANY_STAGES or any(url and not canonical_url(url) for url in (website, careers)) or normalize(name) in company_names:
+                            raise ValueError('Invalid watched company in backup.')
+                        company_names.add(normalize(name))
                 return db.execute('SELECT count(*) FROM jobs').fetchone()[0]
         except (sqlite3.Error, json.JSONDecodeError) as exc:
             raise ValueError('Invalid or damaged Studio backup.') from exc
+
+    @staticmethod
+    def validate_search_settings(settings):
+        if not isinstance(settings, dict):
+            raise ValueError('Invalid saved search in backup.')
+        for field in ('query', 'feedback_preset'):
+            if field in settings and not isinstance(settings[field], str):
+                raise ValueError('Invalid search query in backup.')
+        for field in ('cities', 'sites'):
+            if field in settings and (not isinstance(settings[field], list) or
+                                      any(not isinstance(v, str) for v in settings[field])):
+                raise ValueError(f'Invalid search {field} in backup.')
+        if 'filters' in settings:
+            if not isinstance(settings['filters'], dict):
+                raise ValueError('Invalid search filters in backup.')
+            from jobspy_features import validate_filters
+            validate_filters(settings['filters'])
 
     def restore(self, source):
         source = Path(source).resolve()
@@ -368,13 +488,14 @@ class Store:
         stamp = today.isoformat()
         soon = (today + timedelta(days=3)).isoformat()
         reminders = []
+        represented_rounds = {(r['job_key'], r['scheduled_at']) for r in self.interviews() if r['scheduled_at']}
         for job in self.jobs():
             if job['_status'] in ('Rejected', 'Archived'):
                 continue
             for kind, field, due in (
                 ('Application deadline', 'reminder', stamp <= job['_deadline'] <= soon),
                 ('Follow-up due', 'follow_reminder', bool(job['_follow_up']) and job['_follow_up'] <= stamp),
-                ('Interview coming up', 'interview_reminder', stamp <= job['_interview_at'][:10] <= (today + timedelta(days=1)).isoformat())):
+                ('Interview coming up', 'interview_reminder', stamp <= job['_interview_at'][:10] <= (today + timedelta(days=1)).isoformat() and (job['_key'], job['_interview_at']) not in represented_rounds)):
                 if due and job['_' + field] != stamp:
                     reminders.append((kind, job, field))
         return reminders
@@ -403,7 +524,10 @@ class Store:
     def save_preset(self, name, settings, interval=0):
         if not name.strip() or not 0 <= float(interval) <= 8760:
             raise ValueError('Enter a name and an interval between 0 and 8760 hours.')
+        source_preset = settings.get('feedback_preset', '')
+        settings = dict(settings, feedback_preset=name.strip())
         with self.connect() as db:
+            self.copy_feedback(db, settings.get('query', ''), source_preset, name.strip())
             db.execute('INSERT OR REPLACE INTO presets VALUES (?,?,?,?)',
                        (name.strip(), json.dumps(settings), float(interval), time.time() + float(interval) * 3600 if interval else 0))
 
@@ -456,7 +580,7 @@ class SearchRunner:
                           fetch_description=settings.get('details', False))
             if settings.get('internships'):
                 if site == 'linkedin':
-                    params['search_term'] += ' (stage OR internship OR stagiaire OR PFE)'
+                    params['search_term'] = f'({term}) AND (stage OR internship OR stagiaire OR PFE)'
                 else:
                     params['job_type'] = 'internship'
             if settings.get('days'):
@@ -557,7 +681,8 @@ def parse_source(text, url):
             def value(name):
                 node = fields.get(name)
                 return ''.join(node.itertext()).strip() if node is not None else ''
-            link = fields.get('link')
+            links = [c for c in item if c.tag.split('}')[-1] == 'link']
+            link = next((c for c in links if c.attrib.get('rel', 'alternate') == 'alternate'), None)
             href = (link.attrib.get('href') or value('link')) if link is not None else ''
             from email.utils import parsedate_to_datetime
             posted = value('published') or value('pubDate') or value('updated')
@@ -591,6 +716,8 @@ def parse_source(text, url):
                 locations = item.get('jobLocation') or []
                 if isinstance(locations, dict):
                     locations = [locations]
+                elif not isinstance(locations, list):
+                    locations = []
                 cities = []
                 for location in locations:
                     if isinstance(location, dict):
@@ -601,6 +728,7 @@ def parse_source(text, url):
                 amount = salary.get('value') or {}
                 amount = amount if isinstance(amount, dict) else {'value': amount}
                 rows.append(dict(title=clean(item.get('title')), company=clean(company.get('name')) if isinstance(company, dict) else clean(company),
+                                 _explicit_url=bool(item.get('url') and canonical_url(urljoin(url, clean(item['url'])))),
                                  location='; '.join(cities), job_url=urljoin(url, clean(item.get('url')) or url), site=site,
                                  date_posted=clean(item.get('datePosted'))[:10], job_type=clean(item.get('employmentType')),
                                  valid_through=clean(item.get('validThrough')),

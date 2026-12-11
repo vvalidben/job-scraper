@@ -5,22 +5,26 @@ import math
 import time
 import tkinter as tk
 from tkinter import ttk
+from tkinter import font as tkfont
 
 import jobspy_desktop as core
+from jobspy_i18n import Literal
 
-BG = '#0b1020'
-SIDE = '#0f1629'
-SURFACE = '#151e33'
-RAISED = '#1c2841'
-EDGE = '#29354e'
-TEXT = '#f1f3fb'
-MUTED = '#9ba9c5'
-PURPLE = '#bca7ff'
-LIME = '#dbf596'
-AMBER = '#ebc48d'
+BG = '#F4F3EF'
+SIDE = '#EDF0E9'
+SURFACE = '#FFFFFF'
+RAISED = '#E9EEE8'
+EDGE = '#D8E0D8'
+TEXT = '#172D25'
+MUTED = '#64746C'
+# Retain the exported names used throughout the application.
+PURPLE = '#176B50'
+LIME = '#24775A'
+AMBER = '#A46118'
 
 
 def mix(a, b, t):
+    t = max(0, min(1, t))
     return '#' + ''.join(f'{round(int(a[i:i+2], 16) * (1-t) + int(b[i:i+2], 16) * t):02x}' for i in (1, 3, 5))
 
 
@@ -32,13 +36,42 @@ def rounded(canvas, x1, y1, x2, y2, radius=16, **options):
 
 
 class Motion:
-    """One animation clock with replaceable channels, so rapid input stays smooth."""
+    """A single, idle-free clock with replaceable channels and reduced motion."""
     def __init__(self, root, enabled):
         self.root, self.enabled, self.tasks = root, enabled, {}
         self.timer = None
+        self.closed = False
+        self.trace = enabled.trace_add('write', self.preference_changed) if hasattr(enabled, 'trace_add') else None
+
+    def preference_changed(self, *_):
+        if self.closed or self.enabled.get():
+            return
+        pending = list(self.tasks.items())
+        self.tasks.clear()
+        self._cancel_clock()
+        for key, (_, _, update, done) in pending:
+            try:
+                update(1)
+                if done:
+                    done()
+            except tk.TclError:
+                pass
+
+    def _cancel_clock(self):
+        if self.timer is not None:
+            try:
+                self.root.after_cancel(self.timer)
+            except tk.TclError:
+                pass
+            self.timer = None
 
     def animate(self, key, duration, update, done=None, delay=0):
-        if not self.enabled.get():
+        if self.closed:
+            return
+        self.tasks.pop(key, None)
+        if not self.enabled.get() or duration <= 0:
+            if not self.tasks:
+                self._cancel_clock()
             update(1)
             if done:
                 done()
@@ -49,10 +82,14 @@ class Motion:
 
     def tick(self):
         self.timer = None
+        if self.closed:
+            return
         now = time.perf_counter()
         for key, task in list(self.tasks.items()):
+            if self.tasks.get(key) is not task:
+                continue
             start, duration, update, done = task
-            if now < start:
+            if now < start and self.enabled.get():
                 continue
             t = min(1, (now-start)/duration) if self.enabled.get() else 1
             try:
@@ -63,31 +100,44 @@ class Motion:
             if t >= 1 and self.tasks.get(key) is task:
                 self.tasks.pop(key, None)
                 if done:
-                    done()
-        if self.tasks:
+                    try:
+                        done()
+                    except tk.TclError:
+                        pass
+        if self.tasks and self.timer is None and not self.closed:
             self.timer = self.root.after(16, self.tick)
 
     def cancel(self, key):
         self.tasks.pop(key, None)
+        if not self.tasks:
+            self._cancel_clock()
 
     def close(self):
+        self.closed = True
         self.tasks.clear()
-        if self.timer is not None:
-            self.root.after_cancel(self.timer)
-            self.timer = None
+        self._cancel_clock()
+        if self.trace:
+            try:
+                self.enabled.trace_remove('write', self.trace)
+            except tk.TclError:
+                pass
+            self.trace = None
 
 
 class Action(tk.Canvas):
     def __init__(self, parent, app, text, command, primary=False, compact=False):
-        super().__init__(parent, bg=parent.cget('bg'), height=38 if compact else 46,
-                         width=114 if compact else 210, bd=0, highlightthickness=0,
+        self.text_font = tkfont.Font(root=parent, family='Segoe UI', size=9 if compact else 10, weight='bold')
+        super().__init__(parent, bg=parent.cget('bg'), height=34 if compact else 42,
+                         width=max(76, self.text_font.measure(app.tr(text) if hasattr(app, 'tr') else text) + 30), bd=0, highlightthickness=0,
                          cursor='hand2', takefocus=1)
         self.app, self.text, self.command, self.primary = app, text, command, primary
-        self.state, self.hover, self.focused = 'normal', 0.0, False
+        self.state, self.hover, self.focused, self.pressed = 'normal', 0.0, False, 0.0
+        self.auto_width = True
         self.bind('<Configure>', lambda e: self.draw())
         self.bind('<Enter>', lambda e: self.over(1))
         self.bind('<Leave>', lambda e: self.over(0))
-        self.bind('<Button-1>', lambda e: self.invoke())
+        self.bind('<ButtonPress-1>', self.press)
+        self.bind('<ButtonRelease-1>', self.release)
         self.bind('<Return>', lambda e: self.invoke())
         self.bind('<space>', lambda e: self.invoke())
         self.bind('<FocusIn>', lambda e: self.focus(True))
@@ -99,7 +149,22 @@ class Action(tk.Canvas):
 
     def over(self, target):
         start = self.hover
-        self.app.motion.animate((self, 'hover'), .17, lambda t: self.set_hover(start+(target-start)*t))
+        self.app.motion.animate((self, 'hover'), .16, lambda t: self.set_hover(start+(target-start)*t))
+
+    def press(self, event):
+        if self.state != 'disabled':
+            self.focus_set()
+            self.pressed = 1
+            self.draw()
+        return 'break'
+
+    def release(self, event):
+        was_pressed = self.pressed
+        self.pressed = 0
+        self.draw()
+        if was_pressed and 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            return self.invoke()
+        return 'break'
 
     def set_hover(self, value):
         self.hover = value
@@ -108,23 +173,33 @@ class Action(tk.Canvas):
     def draw(self):
         self.delete('all')
         w, h = self.winfo_width(), self.winfo_height()
-        color = mix(PURPLE, '#d7cbff', self.hover) if self.primary else mix(SURFACE, RAISED, self.hover)
+        color = mix(PURPLE, '#11553F', self.hover) if self.primary else mix(SURFACE, RAISED, self.hover)
+        if self.pressed:
+            color = mix(color, '#0D402F' if self.primary else EDGE, .32)
         if self.state == 'disabled':
             color = RAISED
-        rounded(self, 1, 1, w-1, h-1, 12, fill=color,
-                outline=PURPLE if self.focused else (color if self.primary else EDGE), width=1)
-        self.create_text(w/2 + self.hover*1.5, h/2, text=self.text,
-                         fill=BG if self.primary and self.state != 'disabled' else (MUTED if self.state == 'disabled' else TEXT),
-                         font=('Segoe UI', 10, 'bold'))
+        rounded(self, 1, 1 + self.pressed, w-1, h-2, 9, fill=color,
+                outline=PURPLE if self.focused else (color if self.primary else EDGE), width=2 if self.focused else 1)
+        self.create_text(w/2, h/2 + self.pressed, text=self.text,
+                         fill=SURFACE if self.primary and self.state != 'disabled' else (MUTED if self.state == 'disabled' else TEXT),
+                         font=self.text_font)
 
     def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, str):
+            return super().configure(cnf, **kwargs)
         if cnf:
             kwargs.update(cnf)
+        if 'width' in kwargs:
+            self.auto_width = False
         if 'text' in kwargs:
             self.text = kwargs.pop('text')
+            if self.auto_width:
+                kwargs['width'] = max(76, self.text_font.measure(self.app.tr(self.text) if hasattr(self.app, 'tr') else self.text) + 30)
         if 'state' in kwargs:
             self.state = kwargs.pop('state')
-            self.config(cursor='arrow' if self.state == 'disabled' else 'hand2')
+            super().configure(cursor='arrow' if self.state == 'disabled' else 'hand2')
+            if self.state == 'disabled':
+                self.pressed = 0
         if kwargs:
             super().configure(**kwargs)
         if hasattr(self, 'text'):
@@ -172,11 +247,12 @@ class Toggle(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if self.focused:
             rounded(self, 0, 0, w-1, h-1, 8, fill=self.cget('bg'), outline=PURPLE)
-        self.create_text(2, h/2, anchor='w', text=self.text, fill=TEXT, font=('Segoe UI', 10))
+        self.create_text(2, h/2, anchor='w', text=self.text, fill=TEXT,
+                         width=max(30, w-52), font=('Segoe UI', 9))
         x, y = w-39, h/2-10
         rounded(self, x, y, x+36, y+20, 10, fill=mix(EDGE, PURPLE, self.position), outline='')
         knob = x+10+16*self.position
-        self.create_oval(knob-7, y+3, knob+7, y+17, fill=BG if self.position>.5 else MUTED, outline='')
+        self.create_oval(knob-7, y+3, knob+7, y+17, fill=SURFACE, outline='')
 
     def invoke(self):
         self.var.set(not self.var.get())
@@ -185,14 +261,17 @@ class Toggle(tk.Canvas):
         return 'break'
 
     def destroy(self):
-        self.var.trace_remove('write', self.trace)
+        try:
+            self.var.trace_remove('write', self.trace)
+        except tk.TclError:
+            pass
         self.app.motion.cancel((self, 'toggle'))
         super().destroy()
 
 
 class Metric(tk.Canvas):
     def __init__(self, parent, app, title, subtitle, color):
-        super().__init__(parent, height=86, width=180, bg=BG, bd=0, highlightthickness=0)
+        super().__init__(parent, height=74, width=180, bg=BG, bd=0, highlightthickness=0)
         self.app, self.title, self.subtitle, self.color = app, title, subtitle, color
         self.value, self.target = 0.0, 0
         self.bind('<Configure>', lambda e: self.draw())
@@ -214,130 +293,27 @@ class Metric(tk.Canvas):
     def draw(self):
         self.delete('all')
         w = self.winfo_width()
-        rounded(self, 0, 0, w-1, 85, 16, fill=SURFACE, outline=EDGE)
-        self.create_text(19, 16, anchor='nw', text=self.title, fill=MUTED, font=('Segoe UI', 8, 'bold'))
-        self.create_text(18, 35, anchor='nw', text=f'{round(self.value):02d}', fill=self.color, font=('Segoe UI', 24, 'bold'))
-        self.create_text(w-17, 63, anchor='se', text=self.subtitle, fill=MUTED, font=('Segoe UI', 9))
+        rounded(self, 1, 1, w-2, 72, 12, fill=SURFACE, outline=EDGE)
+        self.create_text(16, 13, anchor='nw', text=self.title, fill=MUTED, font=('Segoe UI', 8, 'bold'))
+        self.create_text(15, 29, anchor='nw', text=f'{round(self.value):02d}', fill=self.color, font=('Segoe UI', 23, 'bold'))
+        if w > 205:
+            self.create_text(w-16, 56, anchor='se', text=self.subtitle, fill=MUTED, font=('Segoe UI', 9))
+
+    def destroy(self):
+        self.app.motion.cancel((self, 'count'))
+        super().destroy()
 
 
 class Hero(tk.Canvas):
+    """A brief route illustration; it comes to rest instead of running forever."""
     def __init__(self, parent, app):
-        super().__init__(parent, height=158, bg=BG, bd=0, highlightthickness=0)
-        self.app, self.phase, self.clock = app, 0.0, None
+        super().__init__(parent, height=134, bg=BG, bd=0, highlightthickness=0)
+        self.app, self.reveal = app, 0.0
         self.bind('<Configure>', lambda e: self.draw())
-        self.clock = self.after(40, self.tick)
-
-    def draw(self):
-        self.delete('all')
-        w = self.winfo_width()
-        rounded(self, 0, 0, w-1, 157, 23, fill='#1a2340', outline='#323e5d')
-        for x in range(max(480, w-360), w-20, 28):
-            self.create_line(x, 18, x, 140, fill='#25304c')
-        for y in range(24, 145, 28):
-            self.create_line(max(490, w-350), y, w-22, y, fill='#25304c')
-        self.create_text(25, 17, anchor='nw', text='A NEW CHAPTER STARTS HERE', fill=LIME, font=('Segoe UI', 8, 'bold'))
-        self.create_text(23, 37, anchor='nw', text='Your next move, in cybersecurity.', fill=TEXT, font=('Segoe UI', 25, 'bold'))
-        self.create_text(25, 84, anchor='nw', text='Discover internships. Find your people. Build what comes next.',
-                         fill='#bbc6df', font=('Segoe UI', 10))
-        x = 25
-        for label in ('MOROCCO', 'RABAT + CASABLANCA', 'EARLY CAREERS'):
-            width = len(label)*6.0+22
-            rounded(self, x, 117, x+width, 140, 11, fill='#26334e', outline='#3a4965')
-            self.create_text(x+11, 128, text=label, anchor='w', fill='#d1daef', font=('Segoe UI', 8, 'bold'))
-            x += width+8
-        if w > 910:
-            cx, cy = w-89, 78
-            for radius in (40, 59):
-                self.create_oval(cx-radius, cy-radius, cx+radius, cy+radius, outline='#4a5275')
-            self.create_polygon(cx-18,cy-21,cx,cy-29,cx+18,cy-21,cx+16,cy+9,cx,cy+26,cx-16,cy+9,
-                                fill='#303657', outline=PURPLE, width=2)
-            self.create_line(cx-8,cy-1,cx-1,cy+6,cx+11,cy-8, fill=LIME, width=3)
-            self.dot = self.create_oval(0,0,0,0, fill=LIME, outline='', tags='orb')
-            self.orbit = (cx, cy)
-            self.move_dot()
-
-    def move_dot(self):
-        if hasattr(self, 'dot') and self.find_withtag('orb'):
-            cx, cy = self.orbit
-            x, y = cx+59*math.cos(self.phase), cy+59*math.sin(self.phase)
-            self.coords(self.dot, x-3, y-3, x+3, y+3)
-
-    def tick(self):
-        if self.app.motion_enabled.get():
-            self.phase += .015
-            self.move_dot()
-        self.clock = self.after(40, self.tick)
-
-    def destroy(self):
-        if self.clock:
-            self.after_cancel(self.clock)
-        super().destroy()
-
-
-class SearchPulse(tk.Canvas):
-    def __init__(self, parent, app):
-        super().__init__(parent, height=3, bg=BG, bd=0, highlightthickness=0)
-        self.app, self.active, self.phase, self.clock = app, False, 0, None
-        self.bind('<Configure>', lambda e: self.draw())
-
-    def draw(self):
-        self.delete('all')
-        w = self.winfo_width()
-        self.create_line(0, 1, w, 1, fill=EDGE, width=2)
-        if self.active:
-            width = w*.23
-            x = (self.phase % 1)*(w+width)-width
-            self.create_line(max(0,x), 1, min(w,x+width), 1, fill=PURPLE, width=3)
-
-    def tick(self):
-        if not self.active:
-            return
-        self.phase = self.phase+.018 if self.app.motion_enabled.get() else .45
-        self.draw()
-        self.clock = self.after(25 if self.app.motion_enabled.get() else 200, self.tick)
-
-    def start(self, *_):
-        if not self.active:
-            self.active = True
-            self.tick()
-
-    def stop(self):
-        self.active = False
-        if self.clock:
-            self.after_cancel(self.clock)
-            self.clock = None
-        self.draw()
-
-    def destroy(self):
-        self.stop()
-        super().destroy()
-
-
-class JobCard(tk.Canvas):
-    def __init__(self, parent, app, job, index):
-        super().__init__(parent, bg=BG, height=158, bd=0, highlightthickness=0,
-                         cursor='hand2', takefocus=1)
-        self.app, self.job, self.hover, self.reveal = app, job, 0.0, 0.0
-        self.bind('<Configure>', lambda e: self.draw())
-        self.bind('<Enter>', lambda e: self.over(1))
-        self.bind('<Leave>', lambda e: self.over(0))
-        self.bind('<Button-1>', lambda e: app.select(job))
-        self.bind('<Return>', lambda e: app.select(job))
-        self.bind('<space>', lambda e: app.select(job))
-        self.bind('<FocusIn>', lambda e: self.over(1))
-        self.bind('<FocusOut>', lambda e: self.over(0))
-        self.app.motion.animate((self, 'reveal'), .38, self.set_reveal, delay=min(index, 7)*.035)
+        app.motion.animate((self, 'intro'), .72, self.set_reveal)
 
     def set_reveal(self, value):
         self.reveal = value
-        self.draw()
-
-    def over(self, target):
-        start = self.hover
-        self.app.motion.animate((self, 'hover'), .18, lambda t: self.set_hover(start+(target-start)*t))
-
-    def set_hover(self, value):
-        self.hover = value
         self.draw()
 
     def draw(self):
@@ -345,43 +321,210 @@ class JobCard(tk.Canvas):
         w = self.winfo_width()
         if w < 40:
             return
+        rounded(self, 1, 1, w-2, 132, 18, fill='#E3EBDD', outline='#D8E3D3')
+        offset = 7 * (1-self.reveal)
+        ink = mix('#E3EBDD', TEXT, self.reveal)
+        self.create_text(24, 17+offset, anchor='nw', text='YOUR NEXT CHAPTER',
+                         fill=mix('#E3EBDD', PURPLE, self.reveal), font=('Segoe UI', 8, 'bold'))
+        self.create_text(22, 36+offset, anchor='nw', text='Make your next move.',
+                         fill=ink, font=('Segoe UI', 25 if w > 600 else 22, 'bold'))
+        subtitle = 'Discover opportunities. Keep every application moving.'
+        self.create_text(24, 82+offset, anchor='nw', text=subtitle, width=max(200, w-300 if w > 650 else w-48),
+                         fill=mix('#E3EBDD', '#526B5A', self.reveal), font=('Segoe UI', 10))
+        if w > 650:
+            origin = w-240
+            self.create_oval(w-178, -62, w+70, 183, outline='#D0DDC9', width=1)
+            self.create_oval(w-154, -38, w+46, 159, outline='#D0DDC9', width=1)
+            route = [(origin, 101), (origin+48, 72), (origin+100, 84), (origin+155, 36)]
+            for index, (start, end) in enumerate(zip(route, route[1:])):
+                progress = max(0, min(1, self.reveal*3-index))
+                if progress:
+                    x = start[0]+(end[0]-start[0])*progress
+                    y = start[1]+(end[1]-start[1])*progress
+                    self.create_line(*start, x, y, fill=PURPLE, width=3, capstyle='round')
+            for index, (x, y) in enumerate(route):
+                if self.reveal*3 >= index:
+                    radius = 5 if index < 3 else 9
+                    self.create_oval(x-radius, y-radius, x+radius, y+radius,
+                                     fill=SURFACE if index < 3 else PURPLE, outline=PURPLE, width=2)
+                    if index == 3:
+                        self.create_line(x-4, y, x-1, y+3, x+5, y-4, fill=SURFACE, width=2)
+            self.create_text(w-34, 111, anchor='e', text='ONE STEP FORWARD',
+                             fill='#688264', font=('Segoe UI', 7, 'bold'))
+
+    def destroy(self):
+        self.app.motion.cancel((self, 'intro'))
+        super().destroy()
+
+
+class SearchPulse(tk.Canvas):
+    """Only a running search requests animation frames, using the shared clock."""
+    def __init__(self, parent, app):
+        super().__init__(parent, height=3, bg=BG, bd=0, highlightthickness=0)
+        self.app, self.active, self.phase = app, False, 0
+        self.trace = app.motion_enabled.trace_add('write', self.preference_changed)
+        self.bind('<Configure>', lambda e: self.draw())
+
+    def draw(self):
+        self.delete('all')
+        w = self.winfo_width()
+        self.create_line(0, 1, w, 1, fill=EDGE, width=2)
+        if self.active:
+            if self.app.motion_enabled.get():
+                length = w*.25
+                x = self.phase*(w+length)-length
+                self.create_line(max(0, x), 1, min(w, x+length), 1, fill=PURPLE, width=3)
+            else:
+                self.create_line(0, 1, w, 1, fill=PURPLE, width=3)
+
+    def preference_changed(self, *_):
+        self.app.motion.cancel((self, 'search'))
+        self.draw()
+        if self.active and self.app.motion_enabled.get():
+            self.tick()
+
+    def set_phase(self, value):
+        self.phase = value
+        self.draw()
+
+    def tick(self):
+        if self.active and self.app.motion_enabled.get():
+            self.app.motion.animate((self, 'search'), 1.15, self.set_phase, self.tick)
+
+    def start(self, *_):
+        if not self.active:
+            self.active = True
+            self.draw()
+            self.tick()
+
+    def stop(self):
+        self.active = False
+        self.app.motion.cancel((self, 'search'))
+        self.draw()
+
+    def destroy(self):
+        self.stop()
+        try:
+            self.app.motion_enabled.trace_remove('write', self.trace)
+        except tk.TclError:
+            pass
+        super().destroy()
+
+
+class JobCard(tk.Canvas):
+    def __init__(self, parent, app, job, index):
+        super().__init__(parent, bg=BG, height=154, bd=0, highlightthickness=0,
+                         cursor='hand2', takefocus=1)
+        self.app, self.job, self.hover, self.reveal = app, job, 0.0, 0.0
+        self.title_font = tkfont.Font(root=self, family='Segoe UI', size=12, weight='bold')
+        self.meta_font = tkfont.Font(root=self, family='Segoe UI', size=9)
+        self.badge_font = tkfont.Font(root=self, family='Segoe UI', size=8, weight='bold')
+        self.focused = False
+        self.bind('<Configure>', lambda e: self.draw())
+        self.bind('<Enter>', lambda e: self.over(1))
+        self.bind('<Leave>', lambda e: self.over(0))
+        self.bind('<Button-1>', lambda e: self.choose())
+        self.bind('<Return>', lambda e: self.choose())
+        self.bind('<space>', lambda e: self.choose())
+        self.bind('<FocusIn>', lambda e: self.focus(True))
+        self.bind('<FocusOut>', lambda e: self.focus(False))
+        if not hasattr(app, '_revealed_cards'):
+            app._revealed_cards = set()
+        identity = job.get('_key') or job.get('job_url') or (job.get('title'), job.get('company'), job.get('location'))
+        if identity in app._revealed_cards:
+            self.reveal = 1.0
+        else:
+            app._revealed_cards.add(identity)
+            self.app.motion.animate((self, 'reveal'), .34, self.set_reveal, delay=min(index, 5)*.035)
+
+    def choose(self):
+        self.focus_set()
+        self.app.select(self.job)
+        return 'break'
+
+    def focus(self, value):
+        self.focused = value
+        self.over(1 if value else 0)
+
+    def set_reveal(self, value):
+        self.reveal = value
+        self.draw()
+
+    def over(self, target):
+        start = self.hover
+        self.app.motion.animate((self, 'hover'), .16, lambda t: self.set_hover(start+(target-start)*t))
+
+    def set_hover(self, value):
+        self.hover = value
+        self.draw()
+
+    def short_text(self, text, width):
+        if self.meta_font.measure(text) <= width:
+            return text
+        while text and self.meta_font.measure(text+'...') > width:
+            text = text[:-1]
+        return text+'...'
+
+    def draw(self):
+        self.delete('all')
+        w = self.winfo_width()
+        if w < 80:
+            return
         selected = self.app.selected is self.job
-        bg = mix(BG, mix(SURFACE, RAISED, self.hover), self.reveal)
+        y = 8*(1-self.reveal)-self.hover
         ink = mix(BG, TEXT, self.reveal)
         muted = mix(BG, MUTED, self.reveal)
-        y = 12*(1-self.reveal)
         company = self.job.get('company') or 'Company not provided'
         title = self.job.get('title') or 'Untitled role'
         marker = ''.join(word[0] for word in company.split()[:2]).upper()
-        rounded(self, 16, 18+y, 54, 56+y, 11, fill='#302c4b', outline='', tags='foreground')
-        self.create_text(35, 37+y, text=marker, fill=mix(BG, PURPLE, self.reveal), font=('Segoe UI', 10, 'bold'), tags='foreground')
-        self.create_text(67, 18+y, anchor='nw', text=(self.job.get('site') or 'Job board').upper(),
-                         fill=muted, font=('Segoe UI', 8, 'bold'), tags='foreground')
-        title_id = self.create_text(66, 38+y, anchor='nw', text=title, fill=ink, width=w-91,
-                                    font=('Segoe UI', 12, 'bold'), tags='foreground')
-        title_bottom = self.bbox(title_id)[3]
-        company_id = self.create_text(17, title_bottom+12, anchor='nw', text=company, fill=muted,
-                                      width=w-35, font=('Segoe UI', 10), tags='foreground')
-        company_bottom = self.bbox(company_id)[3]
-        location_id = self.create_text(17, company_bottom+7, anchor='nw', text=self.job.get('location') or 'Location not provided',
-                                       fill=muted, width=w-35, font=('Segoe UI', 9), tags='foreground')
-        bottom = self.bbox(location_id)[3]+13
+        tints = ('#E2EDE3', '#EFE7DA', '#E4EBE7', '#EEE2DC')
+        tint = tints[sum(ord(c) for c in company) % len(tints)]
+        rounded(self, 18, 19+y, 57, 58+y, 10, fill=mix(BG, tint, self.reveal), outline='', tags='foreground')
+        self.create_text(37, 38+y, text=marker, fill=ink, font=('Segoe UI', 10, 'bold'), tags='foreground')
+        site = self.job.get('site')
+        overline = company + ('  /  '+site.title() if site else '')
+        self.create_text(72, 19+y, anchor='nw', text=Literal(self.short_text(overline, max(40, w-112))),
+                         fill=muted, font=self.meta_font, tags='foreground')
+        title_id = self.create_text(71, 39+y, anchor='nw', text=Literal(title), fill=ink, width=max(50, w-105),
+                                    font=self.title_font, tags='foreground')
+        bottom = max(76+y, self.bbox(title_id)[3]+12)
+        location = self.job.get('location') or 'Location not provided'
+        location_id = self.create_text(19, bottom, anchor='nw', text=Literal(location),
+                                       fill=muted, width=w-40, font=self.meta_font, tags='foreground')
+        bottom = self.bbox(location_id)[3]+14
         evidence = core.internship_evidence(self.job)
-        tag = 'INTERNSHIP' if evidence else 'TYPE UNVERIFIED'
-        color = LIME if evidence else AMBER
-        badge_w = 86 if evidence else 120
-        rounded(self, 17, bottom, 17+badge_w, bottom+23, 9, fill='#26342d' if evidence else '#352d28', outline='', tags='foreground')
-        self.create_text(26, bottom+11, anchor='w', text=tag, fill=mix(BG, color, self.reveal), font=('Segoe UI', 8, 'bold'), tags='foreground')
-        self.create_text(w-18, bottom+11, anchor='e', text=self.job.get('date_posted') or 'Date unavailable',
-                         fill=muted, font=('Segoe UI', 9), tags='foreground')
-        h = max(154, bottom+37-y)
+        tags = [('Internship' if evidence else 'Type unverified', LIME if evidence else AMBER,
+                 '#EAF3E8' if evidence else '#F5EDDF')]
+        status = self.job.get('_status', '')
+        if status and status != 'Interested':
+            tags.append((status, PURPLE, '#E7EFE8'))
+        x = 19
+        for label, color, tint in tags:
+            badge_width = self.badge_font.measure(self.app.tr(label) if hasattr(self.app, 'tr') else label)+18
+            if x+badge_width > w-20:
+                break
+            rounded(self, x, bottom, x+badge_width, bottom+22, 7,
+                    fill=mix(BG, tint, self.reveal), outline='', tags='foreground')
+            self.create_text(x+9, bottom+11, anchor='w', text=label,
+                             fill=mix(BG, color, self.reveal), font=self.badge_font, tags='foreground')
+            x += badge_width+6
+        posted = self.job.get('date_posted') or 'Date unavailable'
+        if self.meta_font.measure(posted)+x+20 < w:
+            self.create_text(w-19, bottom+11, anchor='e', text=posted,
+                             fill=muted, font=self.meta_font, tags='foreground')
+        h = max(151, bottom+36-y)
         if abs(self.winfo_reqheight()-h) > 1:
             self.configure(height=h)
-        background = rounded(self, 1, 1, w-2, h-1, 17, fill=bg,
-                              outline=LIME if selected else mix(EDGE, PURPLE, self.hover), width=1)
+        card_fill = mix(BG, '#F5F9F2' if selected else mix(SURFACE, '#F6F9F3', self.hover), self.reveal)
+        border = PURPLE if selected or self.focused else mix(EDGE, '#9AB9A4', self.hover)
+        background = rounded(self, 1, 1, w-2, h-1, 14, fill=card_fill,
+                              outline=mix(BG, border, self.reveal), width=2 if selected else 1)
         self.tag_lower(background)
         if selected:
-            self.create_oval(w-28, 19, w-20, 27, fill=LIME, outline='')
+            self.create_oval(w-29, 19, w-15, 33, fill=PURPLE, outline='')
+            self.create_line(w-25, 26, w-22, 29, w-18, 23, fill=SURFACE, width=1.5)
+        elif not self.job.get('_seen', True):
+            self.create_oval(w-25, 22, w-19, 28, fill=PURPLE, outline='')
 
     def destroy(self):
         self.app.motion.cancel((self, 'reveal'))
@@ -394,26 +537,53 @@ class StudioApp(core.JobApp):
         self.motion_enabled = tk.BooleanVar(value=True)
         self.motion = Motion(self, self.motion_enabled)
         self.card_widgets = []
+        self._revealed_cards = set()
         self.configure(bg=BG)
-        width = min(1460, self.winfo_screenwidth()-80)
-        height = min(850, self.winfo_screenheight()-150)
+        width = max(480, min(1500, self.winfo_screenwidth()-48))
+        height = max(360, min(920, self.winfo_screenheight()-90))
         self.geometry(f'{width}x{height}')
-        self.minsize(1140, 780)
+        self.minsize(min(1100, width), min(650, height))
+        self.option_add('*Font', ('Segoe UI', 10))
         style = ttk.Style(self)
         style.theme_use('clam')
-        style.configure('Studio.TCombobox', padding=8, fieldbackground=RAISED,
-                        background=RAISED, foreground=TEXT, arrowcolor=PURPLE,
+        for name in ('TCombobox', 'Studio.TCombobox'):
+            style.configure(name, padding=7, fieldbackground=SURFACE,
+                            background=SURFACE, foreground=TEXT, arrowcolor=PURPLE,
+                            bordercolor=EDGE, lightcolor=EDGE, darkcolor=EDGE,
+                            selectforeground=TEXT, selectbackground=RAISED)
+            style.map(name, fieldbackground=[('readonly', SURFACE), ('disabled', BG)],
+                      foreground=[('readonly', TEXT), ('disabled', MUTED)],
+                      selectbackground=[('readonly', SURFACE)], selectforeground=[('readonly', TEXT)],
+                      bordercolor=[('focus', PURPLE)])
+        style.configure('TFrame', background=SURFACE)
+        style.configure('TLabel', background=SURFACE, foreground=TEXT)
+        style.configure('Treeview', background=SURFACE, fieldbackground=SURFACE,
+                        foreground=TEXT, bordercolor=EDGE, lightcolor=EDGE, darkcolor=EDGE,
+                        rowheight=35, font=('Segoe UI', 10))
+        style.map('Treeview', background=[('selected', '#DDECE1')], foreground=[('selected', TEXT)])
+        style.configure('Treeview.Heading', background=BG, foreground=MUTED,
+                        relief='flat', padding=(10, 10), font=('Segoe UI', 9, 'bold'))
+        style.map('Treeview.Heading', background=[('active', RAISED)])
+        style.configure('TNotebook', background=SURFACE, borderwidth=0, tabmargins=(0, 4, 0, 0))
+        style.configure('TNotebook.Tab', background=BG, foreground=MUTED,
+                        padding=(16, 9), font=('Segoe UI', 9, 'bold'), borderwidth=0)
+        style.map('TNotebook.Tab', background=[('selected', SURFACE), ('active', RAISED)],
+                  foreground=[('selected', PURPLE), ('active', TEXT)])
+        style.configure('TButton', background=SURFACE, foreground=TEXT, padding=(12, 8),
                         bordercolor=EDGE, lightcolor=EDGE, darkcolor=EDGE)
-        style.map('Studio.TCombobox', fieldbackground=[('readonly', RAISED)],
-                  foreground=[('readonly', TEXT)], selectbackground=[('readonly', RAISED)],
-                  selectforeground=[('readonly', TEXT)])
+        style.map('TButton', background=[('active', RAISED)])
         style.configure('Studio.Vertical.TScrollbar', troughcolor=BG, background=EDGE,
                         bordercolor=BG, lightcolor=EDGE, darkcolor=EDGE, arrowcolor=MUTED,
                         width=9, arrowsize=9, gripcount=0)
         style.map('Studio.Vertical.TScrollbar', background=[('active', MUTED)])
-        self.option_add('*TCombobox*Listbox.background', RAISED)
+        for name in ('Vertical.TScrollbar', 'Horizontal.TScrollbar'):
+            style.configure(name, troughcolor=BG, background=EDGE, bordercolor=BG,
+                            lightcolor=EDGE, darkcolor=EDGE, arrowcolor=MUTED, width=10, arrowsize=10)
+            style.map(name, background=[('active', MUTED)])
+        self.option_add('*TCombobox*Listbox.background', SURFACE)
         self.option_add('*TCombobox*Listbox.foreground', TEXT)
-        self.option_add('*TCombobox*Listbox.selectBackground', '#534377')
+        self.option_add('*TCombobox*Listbox.selectBackground', '#DDECE1')
+        self.option_add('*TCombobox*Listbox.selectForeground', TEXT)
 
     def label(self, parent, text, size=10, bold=False, fg=TEXT, bg=None, **kwargs):
         return tk.Label(parent, text=text, font=('Segoe UI', size, 'bold' if bold else 'normal'),
@@ -423,7 +593,7 @@ class StudioApp(core.JobApp):
         return Action(parent, self, text, command, primary)
 
     def section(self, parent, number, title):
-        row = tk.Frame(parent, bg=SIDE)
+        row = tk.Frame(parent, bg=parent.cget('bg'))
         row.pack(fill='x', pady=(19, 6))
         self.label(row, number, 8, True, PURPLE).pack(side='left', padx=(0, 9))
         self.label(row, title.upper(), 8, True, MUTED).pack(side='left')
@@ -431,7 +601,7 @@ class StudioApp(core.JobApp):
     def entry(self, parent, variable, bg=SURFACE):
         border = tk.Frame(parent, bg=EDGE, padx=1, pady=1)
         entry = tk.Entry(border, textvariable=variable, relief='flat', bd=10, bg=bg,
-                         fg=TEXT, insertbackground=PURPLE, selectbackground='#534377',
+                         fg=TEXT, insertbackground=PURPLE, selectbackground='#DDECE1',
                          selectforeground=TEXT, font=('Segoe UI', 11))
         entry.pack(fill='x')
         entry.bind('<FocusIn>', lambda e: border.configure(bg=PURPLE))

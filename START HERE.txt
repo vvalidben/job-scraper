@@ -1,11 +1,16 @@
 JOBSPY STUDIO
 
-Double-click the "Open JobSpy" Windows shortcut to open the desktop app.
+Double-click "Open JobSpy.cmd" to run the updated app from this folder.
+The "Open JobSpy.lnk" shortcut opens the separately installed copy. Update
+that copy with release\JobSpyStudio-Setup-1.3.0.exe to get the latest changes.
 
 The Studio design includes animated job cards, smooth hover states,
 number counters and search progress. Use the Motion switch in the top
-bar to turn animation off. The job detail panel and sidebar can scroll
-when the window is small.
+bar to turn animation off. Search settings and the job detail tabs scroll
+when the window is small. Drag the divider to resize results and details.
+Use the navigation rail for saved jobs, applications and your CV profile.
+Workspace tools contains imports, exports, backups and background mode.
+Ctrl+F finds saved jobs; Ctrl+Enter searches; Ctrl+, opens search settings.
 
 1. Enter a keyword: cybersecurity, cybersécurité, SOC, or sécurité informatique.
 2. Choose Rabat and/or Casablanca, job boards, and posting age.
@@ -28,6 +33,14 @@ details. Stop waits for the current request to finish. No application is
 submitted automatically.
 
 NEW WORKSPACE TOOLS
+- Application board: find jobs by title, company, city, notes or recruiter,
+  then move them between application stages.
+- Status history: review a job's recorded stage changes in local time.
+- Application documents: attach the exact CV and cover letter for each job.
+- Export calendar: save dates from the current view as an .ics calendar file.
+- CV & skills profile: edit added skills and custom synonyms in the second tab.
+- Add a job manually: save postings that cannot be imported.
+- Progress dashboard: weekly applications, interviews and follow-ups.
 - Advanced filters: work mode, experience, salary, excluded words/companies.
 - Track / notes: application dates, recruiters, interviews and follow-ups.
 - Check posting: availability, last check and source deadline extraction.
@@ -38,5 +51,36 @@ NEW WORKSPACE TOOLS
 
 See README.md for setup, details, limitations and verification commands.
 
+WINDOWS INSTALLER
+Use release\JobSpyStudio-Setup-1.3.0.exe to install or update on a Windows x64 PC.
+Python is included. To transfer your current workspace, save a full backup
+and restore it in the installed app. Enable background mode there separately.
+
+SEARCH RELEVANCE
+Search matches checks both internship labels and the field you searched for.
+Cybersecurity results need evidence in the role itself. Unrelated AI and
+commercial internships stay in Saved library. Other filters still apply there.
+Changing the focus updates the saved shortlist; Search opportunities fetches new jobs.
+
 If Windows cannot open the launcher, run this in PowerShell:
 & "C:\job scraper\.venv\Scripts\pythonw.exe" "C:\job scraper\jobspy_desktop.py"
+
+VERSION 1.2.0
+- Application checklist: add tasks and due dates from a job's Application tab.
+- Interview workspace: save rounds, preparation questions, notes and feedback.
+- Compare opportunities: choose 2–4 saved jobs in Workspace tools.
+- English / Français: switch language in the top bar.
+- Save from browser: open Workspace tools for Chrome/Edge extension setup.
+  Browser capture needs one-time extension loading and pairing; Studio must be open.
+Task and interview dates also appear in calendar exports and progress totals.
+All workspace records are included in full backups, with a safety copy before upgrade.
+
+VERSION 1.3.0
+- Today: a single agenda for tasks, interviews, follow-ups and approaching deadlines.
+- Not relevant: hide a posting from this search, optionally excluding matching future offers.
+  Remove feedback in Workspace tools to undo it. Your library keeps every posting.
+- Export application pack: save a job's documents, posting, notes and preparation as one ZIP.
+- Company watchlist: store target employers, career links, contacts and research notes.
+- Skill-gap trends: see frequent missing skills across the current view, with example jobs.
+Find these tools in Workspace tools and the relevant tabs in job details.
+Full backups include company records and feedback. A safety backup is made before upgrading.

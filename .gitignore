@@ -11,3 +11,10 @@ startup-error.txt
 .env
 .env.*
 !.env.example
+build/
+dist/
+release/
+tools/
+*.spec
+build-output.log
+installer/*.log

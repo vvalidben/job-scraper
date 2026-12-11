@@ -193,7 +193,11 @@ def inspect_listing(job, fetch=None, today=None):
     try:
         status, text, url = (fetch or fetch_page)(job.get('job_url', ''))
         if status in (404, 410):
-            result.update(availability='Closed', availability_note=f'Original posting returned HTTP {status}.')
+            original = canonical_url(job.get('job_url'))
+            if original and canonical_url(url) == original:
+                result.update(availability='Closed', availability_note=f'Original posting returned HTTP {status}.')
+            else:
+                result['availability_note'] = f'Redirected page returned HTTP {status}; the original posting could not be verified.'
             return result
         if status != 200:
             result['availability_note'] = f'HTTP {status}; availability could not be verified.'
@@ -206,8 +210,11 @@ def inspect_listing(job, fetch=None, today=None):
         except ValueError:
             entries = []
         # Do not use a recommended role on a removed listing as evidence.
-        matches = [j for j in entries if canonical_url(j.get('job_url')) == canonical_url(job.get('job_url'))
-                   or (normalize(j.get('title')) == normalize(job.get('title'))
+        original = canonical_url(job.get('job_url'))
+        matches = [j for j in entries
+                   if (original and j.get('_explicit_url') and canonical_url(j.get('job_url')) == original)
+                   or (normalize(job.get('title')) and normalize(job.get('company'))
+                       and normalize(j.get('title')) == normalize(job.get('title'))
                        and normalize(j.get('company')) == normalize(job.get('company')))]
         if matches:
             posting = matches[0]
@@ -218,6 +225,9 @@ def inspect_listing(job, fetch=None, today=None):
                 if deadline < (today or date.today()).isoformat():
                     result.update(availability='Closed', availability_note='The source application deadline has passed.')
         else:
+            if original and canonical_url(url) != original:
+                result['availability_note'] = 'Redirected to a different page without matching posting data.'
+                return result
             from bs4 import BeautifulSoup
             visible = normalize(BeautifulSoup(text, 'html.parser').get_text(' ', strip=True))
             phrases = ('no longer accepting applications', 'this job has expired',

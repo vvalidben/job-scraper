@@ -15,21 +15,34 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import jobspy_desktop as core
 from jobspy_studio import StudioApp, JobCard, Toggle, BG, SIDE, SURFACE, TEXT, MUTED, PURPLE, EDGE
 from jobspy_services import (Store, SearchRunner, STATUSES, configure_logging, expand_queries,
-                             internship_evidence, match_cv, read_profile, fetch_source, build_tasks)
+                             internship_evidence, fetch_source, build_tasks, matches_query)
+from jobspy_relevance import relevance_evidence
 from jobspy_features import (WorkspaceLock, matches_filters, validate_filters, work_mode,
                             experience_level, native_notify, inspect_listing)
+from jobspy_career_ui import CareerUI
+from jobspy_career import detailed_match
+from jobspy_paths import BASE
+from jobspy_exports import export_stream
+from jobspy_planning_ui import PlanningUI
+from jobspy_capture_ui import CaptureUI
+from jobspy_i18n import Localizer, Literal, install_localization
+from jobspy_productivity_ui import ProductivityUI
+from jobspy_productivity import feedback_allows
 
 core.internship_evidence = internship_evidence
-BASE = Path(__file__).resolve().parent
 
 
-class WorkspaceApp(StudioApp):
+class WorkspaceApp(ProductivityUI, PlanningUI, CaptureUI, CareerUI, StudioApp):
     def __init__(self, store_path=None):
         self.store = Store(store_path or BASE / 'data' / 'studio.sqlite3')
+        install_localization()
+        self.locale = Localizer(self.store.get('language', 'en'))
         self._work_lock = WorkspaceLock(self.store.path)
         self.log = configure_logging(BASE)
         self.runner = SearchRunner()
         self.profile = self.store.get('profile', '')
+        self.skill_synonyms = self.store.get('skill_synonyms', {})
+        self.extra_skills = self.store.get('extra_skills', [])
         self.failed_tasks = self.store.get('failed_tasks', [])
         self.active_search = None
         self.active_settings = None
@@ -40,10 +53,24 @@ class WorkspaceApp(StudioApp):
         self._schedule_timer = None
         self._closing = False
         self._matching = {}
+        self._focus_timer = None
         super().__init__()
+        self.query.trace_add('write', self.focus_changed)
         self.title('JobSpy Studio — Career Workspace')
         self._schedule_timer = self.after(1500, self.schedule_tick)
         self.report_callback_exception = self.callback_error
+        self.init_capture()
+
+    def tr(self, text, **values):
+        return self.locale.tr(text, **values)
+
+    def set_language(self, language):
+        self.locale.language = language if language in ('en', 'fr') else 'en'
+        self.store.set('language', self.locale.language)
+        if hasattr(self, 'language_choice'):
+            self.language_choice.set('Français' if self.locale.language == 'fr' else 'English')
+        self.locale.refresh(self)
+        self.render()
 
     def configure_styles(self):
         super().configure_styles()
@@ -53,7 +80,7 @@ class WorkspaceApp(StudioApp):
         self.details_enabled = tk.BooleanVar(value=saved.get('details', False))
         self.notifications = tk.BooleanVar(value=self.store.get('notifications', True))
         self.alerts_text = tk.StringVar(value='Saved locally · background available')
-        self.view = tk.StringVar(value='All jobs')
+        self.view = tk.StringVar(value='Search matches')
         self.status_filter = tk.StringVar(value='Any status')
         self.sort = tk.StringVar(value='Newest')
         self.preset_name = tk.StringVar()
@@ -64,6 +91,7 @@ class WorkspaceApp(StudioApp):
 
     def apply_settings(self, settings):
         self.query.set(settings.get('query', 'cybersecurity'))
+        self.preset_name.set(settings.get('feedback_preset', ''))
         for name, var in self.cities.items():
             var.set(name in settings.get('cities', ['Rabat', 'Casablanca']))
         for name, var in self.sites.items():
@@ -89,60 +117,25 @@ class WorkspaceApp(StudioApp):
         expand_queries(query, self.expand.get())
         return dict(query=query, cities=cities, sites=sites, internships=self.internships.get(),
                     limit=int(self.limit.get()), days={'Any time': 0, 'Past 24 hours': 1, 'Past 7 days': 7, 'Past 30 days': 30}[self.age.get()],
-                    expand=self.expand.get(), details=self.details_enabled.get(), filters=validate_filters(self.filters))
+                    expand=self.expand.get(), details=self.details_enabled.get(), filters=validate_filters(self.filters),
+                    feedback_preset=self.feedback_context()[1])
 
     def build(self):
-        super().build()
-        form = self.filter_scroll.body
-        self.section(form, '05', 'Search intelligence')
-        self.label(form, 'Separate terms with ;  (up to 8)', 8, fg=MUTED).pack(fill='x')
-        Toggle(form, self, 'Expand related keywords', self.expand).pack(fill='x')
-        Toggle(form, self, 'Fetch full descriptions', self.details_enabled).pack(fill='x')
-        self.label(form, 'OTHER CITIES · COMMA SEPARATED', 8, True, MUTED).pack(fill='x', pady=(12, 6))
-        self.entry(form, self.extra_cities).pack(fill='x')
-        self.button(form, 'Advanced filters', self.filters_dialog).pack(fill='x', pady=(8, 3))
-        self.section(form, '06', 'Saved searches')
-        self.preset_combo = ttk.Combobox(form, textvariable=self.preset_name, state='readonly', style='Studio.TCombobox')
-        self.preset_combo.pack(fill='x', pady=(0, 6))
-        self.button(form, 'Load saved search', self.load_preset).pack(fill='x', pady=3)
-        self.button(form, 'Save / schedule search', self.save_preset).pack(fill='x', pady=3)
-        self.button(form, 'Manage schedules', self.manage_presets).pack(fill='x', pady=3)
-        self.button(form, 'Retry failed sources', self.retry_failed).pack(fill='x', pady=(12, 3))
-        self.section(form, '07', 'Your workspace')
-        self.button(form, 'CV & skills profile', self.profile_dialog).pack(fill='x', pady=3)
-        self.button(form, 'Search history', self.history_dialog).pack(fill='x', pady=3)
-        self.button(form, 'Sources & imports', self.sources_dialog).pack(fill='x', pady=3)
-        self.button(form, 'Background & notifications', self.background_dialog).pack(fill='x', pady=3)
-        self.button(form, 'Backup & restore', self.backup_dialog).pack(fill='x', pady=3)
-        self.button(form, 'Check visible postings (25)', self.check_visible).pack(fill='x', pady=3)
-        Toggle(form, self, 'Job & reminder notifications', self.notifications, self.save_notifications).pack(fill='x')
-        self.label(form, 'Enable background mode for searches\nwhen this window is closed.\nCV text stays on this computer.', 8, fg=MUTED,
-                   wraplength=210, justify='left').pack(fill='x', pady=(8, 16))
-        self.refresh_presets()
-        main = self.hero.master
-        toolbar = tk.Frame(main, bg=BG)
-        toolbar.pack(fill='x', pady=(0, 8), before=self.cards.master)
-        for variable, values, width in ((self.view, ('All jobs', 'New / unread', 'Favorites', 'Tracked applications', 'Upcoming deadlines', 'Follow-ups due', 'Upcoming interviews', 'Closed postings'), 19),
-                (self.status_filter, ('Any status',) + STATUSES, 15),
-                (self.sort, ('Newest', 'Best CV match', 'Company', 'Deadline'), 16)):
-            box = ttk.Combobox(toolbar, textvariable=variable, values=values, width=width,
-                               state='readonly', style='Studio.TCombobox')
-            box.pack(side='left', padx=(0, 7))
-            box.bind('<<ComboboxSelected>>', lambda e: self.reset_view())
-        self.button(toolbar, 'Mark view read', self.mark_read).pack(side='right')
-        nav = tk.Frame(main, bg=BG)
-        nav.pack(fill='x', pady=(0, 4), before=self.cards.master)
-        self.page_text = tk.StringVar()
-        self.label(nav, '', 8, fg=MUTED, textvariable=self.page_text).pack(side='left')
-        for text, delta in (('Next →', 1), ('← Previous', -1)):
-            tk.Button(nav, text=text, command=lambda d=delta: self.change_page(d), bg=SURFACE,
-                      fg=TEXT, relief='flat', padx=10).pack(side='right', padx=3)
-        self.label(nav, '', 8, fg=PURPLE, textvariable=self.alerts_text).pack(side='right', padx=12)
-        self.render()
+        from jobspy_shell import build_shell
+        build_shell(self)
 
     def reset_view(self):
         self.page = 0
         self.render()
+
+    def focus_changed(self, *_):
+        if self._focus_timer:
+            self.after_cancel(self._focus_timer)
+        def refresh():
+            self._focus_timer = None
+            self.alerts_text.set('Shortlist checked against your current search focus.')
+            self.reset_view()
+        self._focus_timer = self.after(200, refresh)
 
     def wheel(self, event):
         widget = self.winfo_containing(event.x_root, event.y_root)
@@ -160,7 +153,7 @@ class WorkspaceApp(StudioApp):
     def score(self, job):
         key = (job.get('_key'), job.get('description'), job.get('skills'), job.get('title'))
         if key not in self._matching:
-            self._matching[key] = match_cv(job, self.profile)
+            self._matching[key] = detailed_match(job, self.profile, self.skill_synonyms, self.extra_skills)
         return self._matching[key]
 
     def render(self):
@@ -170,14 +163,20 @@ class WorkspaceApp(StudioApp):
         word = self.find.get().casefold().strip()
         today = date.today().isoformat()
         soon = (date.today() + timedelta(days=7)).isoformat()
+        query, feedback_preset = self.feedback_context()
+        feedback_rules = self.store.feedback(query, feedback_preset)
         def accepts(j):
             if not matches_filters(j, self.filters):
+                return False
+            view = self.view.get()
+            if view in ('Search matches', 'All jobs', 'New / unread') and not matches_query(j, self.query.get()):
+                return False
+            if view in ('Search matches', 'All jobs', 'New / unread') and not feedback_allows(j, feedback_rules):
                 return False
             if self.internships.get() and not self.unverified.get() and not internship_evidence(j):
                 return False
             if word and word not in ' '.join(str(j.get(k, '')) for k in ('title', 'company', 'location', 'description', '_notes')).casefold():
                 return False
-            view = self.view.get()
             if view == 'New / unread' and j.get('_seen'):
                 return False
             if view == 'Favorites' and not j.get('_favorite'):
@@ -206,7 +205,7 @@ class WorkspaceApp(StudioApp):
         self.page = min(self.page, max(0, (len(self.visible)-1)//self.page_size))
         batch = self.visible[self.page*self.page_size:(self.page+1)*self.page_size]
         self.selected = next((j for j in batch if j.get('_key') == selected_key), batch[0] if batch else None)
-        for metric, value in zip(self.metrics, (len(self.visible), sum(bool(internship_evidence(j)) for j in self.jobs), len(self.jobs))):
+        for metric, value in zip(self.metrics, (len(self.visible), sum(bool(internship_evidence(j)) for j in self.visible), len(self.jobs))):
             metric.configure(text=str(value))
         for child in self.cards.body.winfo_children():
             child.destroy()
@@ -218,8 +217,10 @@ class WorkspaceApp(StudioApp):
             card.pack(fill='x', padx=(0, 2), pady=(0, 11))
             self.card_widgets.append(card)
         if hasattr(self, 'page_text'):
-            self.page_text.set(f'{len(self.visible)} matches · page {self.page+1}/{max(1,(len(self.visible)+59)//60)}')
+            self.page_text.set(self.tr('{count} matches · page {page}/{pages}', count=len(self.visible), page=self.page+1, pages=max(1,(len(self.visible)+59)//60)))
         self.show_detail()
+        if hasattr(self, 'shell_refresh'):
+            self.shell_refresh()
 
     def select(self, job):
         if job.get('_key'):
@@ -228,41 +229,8 @@ class WorkspaceApp(StudioApp):
         super().select(job)
 
     def show_detail(self):
-        super().show_detail()
-        if not self.selected:
-            return
-        job = self.selected
-        children = self.details.winfo_children()
-        panel = tk.Frame(self.details, bg=SURFACE)
-        panel.pack(fill='x', pady=(10, 5), before=children[0])
-        flags = ('NEW · ' if not job.get('_seen') else '') + ('★ · ' if job.get('_favorite') else '') + job.get('_status', 'Interested')
-        self.label(panel, flags, 9, True, PURPLE).pack(fill='x')
-        actions = tk.Frame(panel, bg=SURFACE)
-        actions.pack(fill='x', pady=5)
-        for text, callback in (('☆ Favorite' if not job.get('_favorite') else '★ Saved', self.favorite), ('Track / notes', self.tracker_dialog), ('Check posting', self.check_selected)):
-            tk.Button(actions, text=text, command=callback, bg=BG, fg=TEXT, relief='flat', padx=8, pady=6).pack(side='left', padx=(0, 5))
-        if job.get('_deadline'):
-            origin = 'from source' if job.get('_deadline_origin') == 'source' else 'entered manually'
-            self.wrapped(panel, f"Deadline: {job['_deadline']} ({origin})", 9, fg=PURPLE).pack(fill='x')
-        self.wrapped(panel, f"{work_mode(job)} work mode · {experience_level(job)} experience", 9, fg=MUTED).pack(fill='x')
-        if job.get('min_amount') or job.get('max_amount'):
-            self.wrapped(panel, f"Salary: {job.get('min_amount', '')} – {job.get('max_amount', '')} {job.get('currency', '')} / {job.get('interval', 'unspecified period')}", 9, fg=MUTED).pack(fill='x')
-        self.wrapped(panel, f"Posting: {job.get('_availability', 'Unknown')} · last checked {job.get('_checked_at') or 'never'}", 9, fg=MUTED).pack(fill='x')
-        if job.get('_availability_note'):
-            self.wrapped(panel, job['_availability_note'], 8, fg=MUTED).pack(fill='x')
-        for label, field in (('Applied', 'applied_on'), ('Recruiter', 'recruiter'), ('Contact', 'contact'), ('Interview', 'interview_at'), ('Follow-up', 'follow_up')):
-            if job.get('_' + field):
-                self.wrapped(panel, f'{label}: {job["_" + field]}', 9, fg=MUTED).pack(fill='x')
-        if job.get('sources'):
-            self.wrapped(panel, f"Sources: {job['sources']}", 8, fg=MUTED).pack(fill='x')
-        if self.profile:
-            result = self.score(job)
-            score = f"{result['score']}% skill overlap" if result['score'] is not None else 'No recognized skills to compare'
-            self.wrapped(panel, score, 10, True, PURPLE).pack(fill='x', pady=(6, 0))
-            for label, values in (('Matched', result['matched']), ('Not found in CV', result['missing'])):
-                if values:
-                    self.wrapped(panel, f"{label}: {', '.join(values)}", 9, fg=MUTED).pack(fill='x', pady=3)
-            self.wrapped(panel, 'Keyword evidence only; not a hiring prediction.', 8, fg=MUTED).pack(fill='x')
+        from jobspy_detail import build_detail
+        build_detail(self)
 
     def reload_jobs(self):
         self.jobs = self.store.jobs()
@@ -305,7 +273,9 @@ class WorkspaceApp(StudioApp):
             self.status.set('The background worker is busy. Try again after it finishes.')
             return
         try:
-            settings = settings or self.settings()
+            settings = dict(settings or self.settings())
+            if preset_name:
+                settings['feedback_preset'] = preset_name
             if preset_name and not self.store.claim_preset(preset_name):
                 self._work_lock.release()
                 return
@@ -319,6 +289,7 @@ class WorkspaceApp(StudioApp):
         self.running = True
         self.stop.clear()
         self.new_ids = set()
+        self.alerts_text.set('Checking posting relevance against your search focus.')
         self.notes = ['Full descriptions add requests. Failed boards can be retried; 403/429 responses trigger a cooldown.']
         self.search_button.configure(state='disabled', text='Searching…')
         self.cancel_button.pack(fill='x', pady=(5, 0))
@@ -365,7 +336,12 @@ class WorkspaceApp(StudioApp):
                     self.store.set('failed_tasks', self.failed_tasks)
                     self.store.set('last_search_settings', self.active_settings)
                     prefix = 'Stopped' if result['cancelled'] else ('Search failed' if result.get('fatal') or not result['answered'] else 'Search complete')
-                    summary = f"{prefix}: {len(self.new_ids)} new jobs; {result['answered']} requests completed; {len(self.failed_tasks)} failed."
+                    new_jobs = [j for j in self.store.jobs() if j['_key'] in self.new_ids]
+                    feedback_rules = self.store.feedback(*self.feedback_context(self.active_settings))
+                    matches = [j for j in new_jobs if feedback_allows(j, feedback_rules) and matches_query(j, self.active_settings.get('query', ''))
+                               and (not self.active_settings.get('internships') or internship_evidence(j))
+                               and matches_filters(j, self.active_settings.get('filters', {}))]
+                    summary = f"{prefix}: {len(matches)} matching / {len(self.new_ids)} new jobs saved; {result['answered']} requests completed; {len(self.failed_tasks)} failed."
                     self.store.finish_search(self.active_search, summary, self.failed_tasks)
                     self.running = False
                     self._work_lock.release()
@@ -375,12 +351,9 @@ class WorkspaceApp(StudioApp):
                     self.status.set(summary)
                     self.log.info(summary)
                     changed = True
-                    if self.new_ids:
-                        new_jobs = [j for j in self.store.jobs() if j['_key'] in self.new_ids]
-                        matches = [j for j in new_jobs if (not self.active_settings.get('internships') or internship_evidence(j))
-                                   and matches_filters(j, self.active_settings.get('filters', {}))]
-                        if matches:
-                            self.notify('New opportunities', f'{len(matches)} new matching jobs saved. Select New / unread to review them.')
+                    self.alerts_text.set(f'{len(matches)} new jobs match this search. Other fetched jobs remain in Saved library.')
+                    if matches:
+                        self.notify('New opportunities', f'{len(matches)} new matching jobs saved. Select New / unread to review them.')
                 elif kind == 'imported':
                     new = self.store.upsert(event[1])
                     self.source_running = False
@@ -442,7 +415,7 @@ class WorkspaceApp(StudioApp):
         scroll = self.scroll(win, SURFACE)
         scroll.pack(fill='both', expand=True, padx=22, pady=(20, 5))
         frame = scroll.body
-        self.wrapped(frame, job['title'], 16, True).pack(fill='x', pady=(0, 12))
+        self.wrapped(frame, Literal(job['title']), 16, True).pack(fill='x', pady=(0, 12))
         status = tk.StringVar(value=job.get('_status', 'Interested'))
         favorite = tk.BooleanVar(value=bool(job.get('_favorite')))
         deadline = tk.StringVar(value=job.get('_deadline', ''))
@@ -484,36 +457,6 @@ class WorkspaceApp(StudioApp):
                 messagebox.showerror('Check application details', str(exc), parent=win)
         self.button(win, 'Save application', save, True).pack(fill='x', padx=22, pady=(5, 18))
 
-    def profile_dialog(self):
-        win = self.window('CV & skills profile', '740x650')
-        frame = tk.Frame(win, bg=SURFACE, padx=20, pady=20)
-        frame.pack(fill='both', expand=True)
-        self.wrapped(frame, 'Import or paste your CV / skills', 18, True).pack(fill='x')
-        self.wrapped(frame, 'Saved only in the local database. Matching compares recognized skill keywords mentioned in the listing; it does not assess your proficiency or eligibility.', 10, fg=MUTED).pack(fill='x', pady=10)
-        text = tk.Text(frame, bg=BG, fg=TEXT, insertbackground=TEXT, wrap='word', relief='flat')
-        text.insert('1.0', self.profile)
-        text.pack(fill='both', expand=True)
-        def import_cv():
-            path = filedialog.askopenfilename(parent=win, filetypes=[('CV documents', '*.txt *.md *.pdf *.docx')])
-            if path:
-                try:
-                    value = read_profile(path)
-                    text.delete('1.0', 'end')
-                    text.insert('1.0', value)
-                except Exception as exc:
-                    messagebox.showerror('Could not read CV', str(exc), parent=win)
-        def save():
-            self.profile = text.get('1.0', 'end-1c')[:100_000]
-            self.store.set('profile', self.profile)
-            self._matching.clear()
-            self.render()
-            win.destroy()
-        actions = tk.Frame(frame, bg=SURFACE)
-        actions.pack(fill='x', pady=(12, 0))
-        self.button(actions, 'Import CV', import_cv).pack(side='left')
-        self.button(actions, 'Clear text', lambda: text.delete('1.0', 'end')).pack(side='left', padx=8)
-        self.button(actions, 'Save profile', save, True).pack(side='right')
-
     def refresh_presets(self):
         self.preset_combo.configure(values=[p['name'] for p in self.store.presets()])
 
@@ -537,6 +480,7 @@ class WorkspaceApp(StudioApp):
             return
         self.store.save_preset(name, settings, hours)
         self.preset_name.set(name.strip())
+        self.render()
         self.refresh_presets()
         self.status.set(f'Saved search “{name.strip()}”.' + (f' Repeats every {hours:g} hours; background mode also runs when closed.' if hours else ''))
 
@@ -544,6 +488,8 @@ class WorkspaceApp(StudioApp):
         preset = next((p for p in self.store.presets() if p['name'] == self.preset_name.get()), None)
         if preset:
             self.apply_settings(preset['settings'])
+            self.preset_name.set(preset['name'])
+            self.render()
             self.status.set(f'Loaded “{preset["name"]}”. Click Search opportunities to run it.')
 
     def manage_presets(self):
@@ -716,7 +662,7 @@ class WorkspaceApp(StudioApp):
         frame = tk.Frame(win, bg=SURFACE, padx=22, pady=20)
         frame.pack(fill='both', expand=True)
         self.wrapped(frame, 'Keep your entire workspace', 18, True).pack(fill='x')
-        self.wrapped(frame, 'Backups include all jobs, notes, tracking dates, CV text, saved searches and history. Daily local snapshots retain the latest 7 days of use. Copy a backup to another drive for protection against disk loss.', 10, fg=MUTED).pack(fill='x', pady=12)
+        self.wrapped(frame, 'Backups include all jobs, checklists, interview rounds, application documents, status history, notes, dates, CV text, skills, saved searches and history. Daily local snapshots retain the latest 7 days of use. Copy a backup to another drive for protection against disk loss.', 10, fg=MUTED).pack(fill='x', pady=12)
         self.wrapped(frame, 'Restoring replaces the current workspace. A separate safety copy is created first. Backups contain your CV and contact details.', 10, fg=MUTED).pack(fill='x', pady=8)
         def backup():
             path = filedialog.asksaveasfilename(parent=win, initialdir=BASE,
@@ -743,14 +689,21 @@ class WorkspaceApp(StudioApp):
                 if not self._work_lock.acquire():
                     raise ValueError('Background worker is busy. Try again after it finishes.')
                 try:
+                    self.stop_capture()
                     safety = self.store.restore(path)
+                    self.store.set('capture_enabled', False)
+                    self.store.set('capture_token', '')
                     self.profile = self.store.get('profile', '')
+                    self.skill_synonyms = self.store.get('skill_synonyms', {})
+                    self.extra_skills = self.store.get('extra_skills', [])
+                    self._matching.clear()
                     self.apply_settings(self.store.get('settings', {}))
                     self.notifications.set(self.store.get('notifications', True))
                     self.failed_tasks = self.store.get('failed_tasks', [])
                     self.active_settings = self.store.get('last_search_settings')
                     self.refresh_presets()
                     self.reload_jobs()
+                    self.set_language(self.store.get('language', 'en'))
                     self.status.set(f'Workspace restored. Previous workspace saved to {safety}.')
                     win.destroy()
                 finally:
@@ -795,6 +748,7 @@ class WorkspaceApp(StudioApp):
         self.store.set('notifications', self.notifications.get())
 
     def notify(self, title, text):
+        title, text = self.tr(title), self.tr(text)
         if not self.notifications.get():
             return False
         self.alerts_text.set(text)
@@ -818,6 +772,9 @@ class WorkspaceApp(StudioApp):
                             for kind, job, field in self.store.due_reminders():
                                 if self.notify(kind, f'{job["title"]} · {job.get("company", "")}'):
                                     self.store.annotate(job['_key'], **{field: date.today().isoformat()})
+                            for kind, job, record_kind, record in self.store.due_planning_reminders():
+                                if self.notify(self.tr(kind), record['title'] + ' · ' + job['title']):
+                                    self.store.mark_planning_reminder(record_kind, record)
                     finally:
                         maintenance.release()
                 self.reload_jobs()
@@ -850,7 +807,7 @@ class WorkspaceApp(StudioApp):
                 # Prevent spreadsheet formula execution in user-controlled values.
                 rows.append({k: "'"+str(v) if str(v).lstrip().startswith(('=', '+', '-', '@')) else v for k, v in row.items()})
             fields = list(dict.fromkeys(k for row in rows for k in row))
-            with open(path, 'w', encoding='utf-8-sig', newline='') as stream:
+            with export_stream(path, self.store.path, encoding='utf-8-sig', newline='') as stream:
                 writer = csv.DictWriter(stream, fieldnames=fields)
                 writer.writeheader()
                 writer.writerows(rows)
@@ -864,7 +821,12 @@ class WorkspaceApp(StudioApp):
 
     def close(self):
         self._closing = True
+        self.stop_capture()
+        if getattr(self, '_capture_timer', None):
+            self.after_cancel(self._capture_timer)
         self.stop.set()
+        if self._focus_timer:
+            self.after_cancel(self._focus_timer)
         if self._schedule_timer:
             self.after_cancel(self._schedule_timer)
         try:

@@ -267,7 +267,7 @@ class ImportAndAvailabilityTests(unittest.TestCase):
 
     def test_explicit_closure_and_captcha(self):
         for text, state in (('This job is no longer available', 'Closed'), ('Verify you are human', 'Unknown'), ('Welcome to our careers page', 'Unknown')):
-            self.assertEqual(inspect_listing(posting(), lambda _: (200, text, 'https://example.com'))['availability'], state)
+            self.assertEqual(inspect_listing(posting(), lambda _: (200, text, posting()['job_url']))['availability'], state)
 
     def test_timeout_unknown_and_import_http_failure(self):
         def timeout(_):
