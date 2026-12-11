@@ -16,5 +16,5 @@ if (!$InnoCompiler) {
 if (!$InnoCompiler) { throw 'Inno Setup compiler not found. Pass -InnoCompiler with the full ISCC.exe path.' }
 & $InnoCompiler installer\JobSpyStudio.iss
 if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed.' }
-Compress-Archive -LiteralPath (Join-Path $PSScriptRoot 'browser-extension') -DestinationPath (Join-Path $PSScriptRoot 'release\JobSpyStudio-Capture-1.3.0.zip') -Force
+Compress-Archive -LiteralPath (Join-Path $PSScriptRoot 'browser-extension') -DestinationPath (Join-Path $PSScriptRoot 'release\JobSpyStudio-Capture-1.3.1.zip') -Force
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'release') -Filter '*.exe'

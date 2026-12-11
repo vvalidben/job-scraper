@@ -5,6 +5,12 @@ Double-click **Open JobSpy.cmd** to run this source checkout, or run `jobspy_des
 with the project virtual environment. The existing **Open JobSpy.lnk** shortcut opens the
 installed copy; use the updated installer below to update that copy.
 
+## Version 1.3.1 fix
+
+- Bayt searches with **Internships** enabled no longer return zero results. Bayt rarely tags
+  Moroccan postings as internships, so its contract-type filter is skipped and Studio's local
+  internship and topic checks decide what appears in Search matches.
+
 ## Version 1.3.0 additions
 
 - **Today** in the top bar opens a workspace-wide agenda, independent of search filters:
@@ -73,7 +79,7 @@ calendar exports remain snapshots.
 1. Open **Workspace tools → Save from browser** in Studio. Enable capture and apply the settings.
 2. In Chrome, open `chrome://extensions`; in Edge, open `edge://extensions`. Enable Developer
    mode, choose **Load unpacked**, and select the `browser-extension` folder shown by Studio.
-   The installer includes this folder. You can also extract `release/JobSpyStudio-Capture-1.3.0.zip`.
+   The installer includes this folder. You can also extract `release/JobSpyStudio-Capture-1.3.1.zip`.
 3. Pin **JobSpy Studio Capture** to the toolbar. Copy Studio’s connection key into the extension’s
    connection settings, use the same port (default `52731`), and choose **Save and test connection**.
 4. Browse to an http(s) job posting and click the extension. Review the title, company, location,
@@ -150,7 +156,7 @@ from this version onward. Backups contain attached documents as well as CV text 
 
 ## Windows installer
 
-The built installer is `release/JobSpyStudio-Setup-1.3.0.exe`. It installs for the current user,
+The built installer is `release/JobSpyStudio-Setup-1.3.1.exe`. It installs for the current user,
 creates a Start menu entry, offers a desktop shortcut and includes Python and dependencies.
 The installed app stores data under `%LOCALAPPDATA%\JobSpy Studio\data`, separately from
 program files. Uninstall disables its scheduled background task and preserves workspace data.

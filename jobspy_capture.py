@@ -93,7 +93,7 @@ class CaptureServer:
                 if self.path != '/status':
                     self.reply(404, {'error': 'Unknown endpoint.'})
                     return
-                self.reply(200, {'ok': True, 'language': bridge.store.get('language', 'en'), 'version': '1.3.0'})
+                self.reply(200, {'ok': True, 'language': bridge.store.get('language', 'en'), 'version': '1.3.1'})
 
             def do_POST(self):
                 if not self.gate():

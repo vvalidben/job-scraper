@@ -1,5 +1,5 @@
 #define AppName "JobSpy Studio"
-#define AppVersion "1.3.0"
+#define AppVersion "1.3.1"
 [Setup]
 AppId={{C4ED9124-8A93-4DAD-9966-AB55068EE5A6}
 AppName={#AppName}
